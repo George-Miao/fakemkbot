@@ -62,9 +62,10 @@ def test_split_is_deterministic_and_disjoint(tmp_path: Path) -> None:
     )
 
 
-def test_prepare_writes_valid_chat_records(tmp_path: Path) -> None:
+@pytest.mark.parametrize("output_name", ["processed", "."])
+def test_prepare_writes_valid_chat_records(tmp_path: Path, output_name: str) -> None:
     source = tmp_path / "messages.jsonl"
-    output = tmp_path / "processed"
+    output = tmp_path / output_name
     write_raw(
         source,
         [{"id": index, "text": f"message {index}", "is_forwarded": True} for index in range(4)],
@@ -79,6 +80,31 @@ def test_prepare_writes_valid_chat_records(tmp_path: Path) -> None:
     assert len(train_records) == 3
     assert len(validation_records) == 1
     assert all(record["messages"][-1]["role"] == "assistant" for record in train_records)
+
+
+@pytest.mark.parametrize(
+    ("raw_name", "sibling_name"),
+    [("train.jsonl", "validation.jsonl"), ("validation.jsonl", "train.jsonl")],
+)
+@pytest.mark.parametrize("via_symlink", [False, True])
+def test_prepare_rejects_input_collision_before_writing_either_split(
+    tmp_path: Path, raw_name: str, sibling_name: str, via_symlink: bool
+) -> None:
+    raw = tmp_path / raw_name
+    sibling = tmp_path / sibling_name
+    write_raw(raw, [{"text": text, "is_forwarded": True} for text in ("first", "second")])
+    original = raw.read_bytes()
+    sibling.write_bytes(b"previous split\n")
+    source = raw
+    if via_symlink:
+        source = tmp_path / "messages.jsonl"
+        source.symlink_to(raw.name)
+
+    with pytest.raises(ValueError, match="overwrite input"):
+        prepare_dataset(source, tmp_path)
+
+    assert raw.read_bytes() == original
+    assert sibling.read_bytes() == b"previous split\n"
 
 
 def test_invalid_raw_record_has_line_number(tmp_path: Path) -> None:

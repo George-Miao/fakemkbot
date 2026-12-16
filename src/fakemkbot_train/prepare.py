@@ -115,14 +115,20 @@ def prepare_dataset(
     seed: int = 42,
     forwarded_only: bool = True,
 ) -> tuple[int, int]:
+    train_path = output_dir / "train.jsonl"
+    validation_path = output_dir / "validation.jsonl"
+    for output_path in (train_path, validation_path):
+        if output_path.exists() and input_path.samefile(output_path):
+            raise ValueError(f"Output {output_path} would overwrite input {input_path}")
+
     records = load_records(input_path, forwarded_only=forwarded_only)
     train, validation = split_records(
         records,
         validation_ratio=validation_ratio,
         seed=seed,
     )
-    write_jsonl(output_dir / "train.jsonl", train)
-    write_jsonl(output_dir / "validation.jsonl", validation)
+    write_jsonl(train_path, train)
+    write_jsonl(validation_path, validation)
     return len(train), len(validation)
 
 
