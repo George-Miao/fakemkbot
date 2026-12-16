@@ -1,6 +1,5 @@
 use std::{
-    env,
-    fs::{self, File},
+    env, fs,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,6 +11,7 @@ use grammers_client::{Client, tl::enums::Message};
 use grammers_mtsender::SenderPool;
 use grammers_session::{storages::SqliteSession, types::PeerRef};
 use serde::Serialize;
+use tempfile::NamedTempFile;
 
 #[derive(Parser)]
 #[command(about = "Collect forwarded Telegram text as JSONL")]
@@ -61,9 +61,9 @@ impl Config {
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
-struct MessageRecord {
+struct MessageRecord<'a> {
     id: i32,
-    text: String,
+    text: &'a str,
     is_forwarded: bool,
 }
 
@@ -75,14 +75,14 @@ fn required_env(name: &str) -> Result<String> {
     Ok(value)
 }
 
-fn clean_record(id: i32, text: &str, is_forwarded: bool) -> Option<MessageRecord> {
+fn clean_record(id: i32, text: &str, is_forwarded: bool) -> Option<MessageRecord<'_>> {
     let text = text.trim();
     if !is_forwarded || text.is_empty() {
         return None;
     }
     Some(MessageRecord {
         id,
-        text: text.to_owned(),
+        text,
         is_forwarded,
     })
 }
@@ -125,54 +125,99 @@ fn message_id_batch(next_id: i32, max_id: Option<i32>) -> Vec<i32> {
     (next_id..=last_id).collect()
 }
 
-#[derive(Default)]
-struct History {
-    records: Vec<MessageRecord>,
+struct History<W> {
+    writer: W,
+    accepted: usize,
     consecutive_missing: usize,
 }
 
-impl History {
-    fn observe(&mut self, message: Option<&Message>) {
+impl<W: Write> History<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            accepted: 0,
+            consecutive_missing: 0,
+        }
+    }
+
+    fn observe(&mut self, message: Option<&Message>) -> Result<()> {
         match message {
             None | Some(Message::Empty(_)) => self.consecutive_missing += 1,
             Some(Message::Service(_)) => self.consecutive_missing = 0,
             Some(Message::Message(post)) => {
-                self.record(post.id, &post.message, post.fwd_from.is_some());
+                self.record(post.id, &post.message, post.fwd_from.is_some())?;
             }
         }
+        Ok(())
     }
 
-    fn record(&mut self, id: i32, text: &str, is_forwarded: bool) {
+    fn record(&mut self, id: i32, text: &str, is_forwarded: bool) -> Result<()> {
         self.consecutive_missing = 0;
         if let Some(record) = clean_record(id, text, is_forwarded) {
-            self.records.push(record);
+            serde_json::to_writer(&mut self.writer, &record).context("Failed to encode message")?;
+            self.writer
+                .write_all(b"\n")
+                .context("Failed to write message")?;
+            self.accepted += 1;
         }
+        Ok(())
     }
 
     fn should_stop_early(&self, max_id: Option<i32>, limit: usize, max_empty_run: usize) -> bool {
         (max_id.is_none() && self.consecutive_missing >= max_empty_run)
-            || (limit != 0 && self.records.len() >= limit)
+            || (limit != 0 && self.accepted >= limit)
     }
 }
 
-async fn collect(
-    client: &Client,
-    chat: PeerRef,
-    max_id: Option<i32>,
-    limit: usize,
-    max_empty_run: usize,
-) -> Result<Vec<MessageRecord>> {
-    if max_id.is_some_and(|max_id| max_id <= 0) {
+struct Collection<'a> {
+    history: History<BufWriter<NamedTempFile>>,
+    output: &'a Path,
+}
+
+impl<'a> Collection<'a> {
+    fn create(output: &'a Path) -> Result<Self> {
+        let parent = output.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+        let file = NamedTempFile::new_in(parent)
+            .with_context(|| format!("Failed to stage output in {}", parent.display()))?;
+        Ok(Self {
+            history: History::new(BufWriter::new(file)),
+            output,
+        })
+    }
+
+    fn publish(self) -> Result<usize> {
+        if self.history.accepted == 0 {
+            return Err(anyhow!("No forwarded text messages were found"));
+        }
+        let file = self
+            .history
+            .writer
+            .into_inner()
+            .context("Failed to flush message file")?;
+        file.as_file()
+            .sync_all()
+            .context("Failed to sync message file")?;
+        file.persist(self.output)
+            .with_context(|| format!("Failed to replace {}", self.output.display()))?;
+        Ok(self.history.accepted)
+    }
+}
+
+async fn collect(client: &Client, chat: PeerRef, args: &Args) -> Result<usize> {
+    if args.max_id.is_some_and(|max_id| max_id <= 0) {
         return Err(anyhow!("Maximum message ID must be greater than zero"));
     }
-    if max_empty_run == 0 {
+    if args.max_empty_run == 0 {
         return Err(anyhow!("Maximum empty run must be greater than zero"));
     }
 
-    let mut history = History::default();
+    let mut collection = Collection::create(&args.output)?;
+    let history = &mut collection.history;
     let mut next_id = 1_i32;
     'history: loop {
-        let ids = message_id_batch(next_id, max_id);
+        let ids = message_id_batch(next_id, args.max_id);
         let Some(&last_id) = ids.last() else {
             break;
         };
@@ -182,8 +227,8 @@ async fn collect(
             .context("Failed to read chat messages by ID")?;
 
         for message in messages {
-            history.observe(message.as_ref().map(|message| &message.raw));
-            if history.should_stop_early(max_id, limit, max_empty_run) {
+            history.observe(message.as_ref().map(|message| &message.raw))?;
+            if history.should_stop_early(args.max_id, args.limit, args.max_empty_run) {
                 break 'history;
             }
         }
@@ -193,41 +238,7 @@ async fn collect(
         }
         next_id = last_id + 1;
     }
-    Ok(history.records)
-}
-
-fn write_records(path: &Path, records: &[MessageRecord]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow!("Output path needs a file name"))?;
-    let temporary_path = parent.join(format!(".{file_name}.tmp"));
-
-    let result = (|| -> Result<()> {
-        let file = File::create(&temporary_path)
-            .with_context(|| format!("Failed to create {}", temporary_path.display()))?;
-        let mut writer = BufWriter::new(file);
-        for record in records {
-            serde_json::to_writer(&mut writer, record).context("Failed to encode message")?;
-            writer.write_all(b"\n").context("Failed to write message")?;
-        }
-        writer.flush().context("Failed to flush message file")?;
-        writer
-            .get_ref()
-            .sync_all()
-            .context("Failed to sync message file")?;
-        drop(writer);
-        fs::rename(&temporary_path, path)
-            .with_context(|| format!("Failed to replace {}", path.display()))?;
-        Ok(())
-    })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary_path);
-    }
-    result
+    collection.publish()
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -241,20 +252,25 @@ async fn main() -> Result<()> {
     } else {
         println!("Scanning message IDs from 1 until history ends");
     }
-    let records = collect(&client, chat, args.max_id, args.limit, args.max_empty_run).await?;
-    if records.is_empty() {
-        return Err(anyhow!("No forwarded text messages were found"));
-    }
-    write_records(&args.output, &records)?;
-    println!("Collected {} forwarded text messages", records.len());
+    let count = tokio::select! {
+        biased;
+        interrupted = tokio::signal::ctrl_c() => {
+            interrupted.context("Failed to listen for Ctrl-C")?;
+            return Err(anyhow!("Collection interrupted"));
+        }
+        result = collect(&client, chat, &args) => result?,
+    };
+    println!("Collected {count} forwarded text messages");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, io::Write};
+
     use grammers_client::tl::types::MessageEmpty;
 
-    use super::{History, Message, MessageRecord, clean_record, message_id_batch};
+    use super::{Collection, History, Message, MessageRecord, clean_record, message_id_batch};
 
     #[test]
     fn keeps_forwarded_non_empty_text() {
@@ -262,7 +278,7 @@ mod tests {
             clean_record(7, "  hello  ", true),
             Some(MessageRecord {
                 id: 7,
-                text: "hello".to_owned(),
+                text: "hello",
                 is_forwarded: true,
             })
         );
@@ -300,34 +316,77 @@ mod tests {
 
     #[test]
     fn bounded_scan_crosses_gaps_but_respects_the_record_limit() {
-        let mut history = History::default();
+        let mut history = History::new(Vec::new());
         for _ in 0..3 {
-            history.observe(None);
+            history.observe(None).unwrap();
             assert!(!history.should_stop_early(Some(5), 1, 2));
         }
 
-        history.record(4, "hello", true);
-        assert_eq!(history.records[0].id, 4);
+        history.record(4, "hello", true).unwrap();
+        assert_eq!(
+            history.writer,
+            b"{\"id\":4,\"text\":\"hello\",\"is_forwarded\":true}\n"
+        );
         assert!(!history.should_stop_early(Some(5), 0, 2));
         assert!(history.should_stop_early(Some(5), 1, 2));
     }
 
     #[test]
     fn discovery_counts_only_consecutive_missing_ids() {
-        let mut history = History::default();
+        let mut history = History::new(std::io::sink());
         for (id, text, forwarded) in [(2, "", true), (4, " \n ", true), (6, "ordinary", false)] {
-            history.observe(None);
+            history.observe(None).unwrap();
             assert!(!history.should_stop_early(None, 1, 2));
-            history.record(id, text, forwarded);
+            history.record(id, text, forwarded).unwrap();
         }
-        assert!(history.records.is_empty());
+        assert_eq!(history.accepted, 0);
 
-        history.observe(None);
+        history.observe(None).unwrap();
         assert!(!history.should_stop_early(None, 1, 2));
-        history.observe(Some(&Message::Empty(MessageEmpty {
-            id: 8,
-            peer_id: None,
-        })));
+        history
+            .observe(Some(&Message::Empty(MessageEmpty {
+                id: 8,
+                peer_id: None,
+            })))
+            .unwrap();
         assert!(history.should_stop_early(None, 1, 2));
+    }
+
+    #[test]
+    fn incomplete_record_propagates_write_error_without_counting_it() {
+        let mut bytes = [0; 4];
+        let mut history = History::new(&mut bytes[..]);
+        assert!(history.record(1, "hello", true).is_err());
+        assert!(!history.should_stop_early(None, 1, 2));
+    }
+
+    #[test]
+    fn only_a_completed_nonempty_scan_replaces_the_dataset() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("messages.jsonl");
+        fs::write(&output, b"previous\n").unwrap();
+
+        let mut scan = Collection::create(&output).unwrap();
+        scan.history.record(3, "  first\r\nline  ", true).unwrap();
+        scan.history.writer.flush().unwrap();
+
+        let mut abandoned = Collection::create(&output).unwrap();
+        abandoned.history.record(1, "unfinished", true).unwrap();
+        drop(abandoned);
+        let empty = Collection::create(&output).unwrap();
+        assert!(empty.publish().is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"previous\n");
+
+        scan.history.record(4, "ordinary", false).unwrap();
+        scan.history.record(5, "héllo \"again\"", true).unwrap();
+        assert_eq!(scan.publish().unwrap(), 2);
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            concat!(
+                "{\"id\":3,\"text\":\"first\\r\\nline\",\"is_forwarded\":true}\n",
+                "{\"id\":5,\"text\":\"héllo \\\"again\\\"\",\"is_forwarded\":true}\n",
+            )
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
