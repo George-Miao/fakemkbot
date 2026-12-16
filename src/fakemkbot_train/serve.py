@@ -8,7 +8,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
-from fakemkbot_train.generate import Generator
 from fakemkbot_train.prepare import USER_PROMPT
 
 
@@ -76,6 +75,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+
+    from fakemkbot_train.generate import Generator
+
     generator = Generator(args.adapter)
     serve(
         generator,
