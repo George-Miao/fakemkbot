@@ -3,11 +3,13 @@ from __future__ import annotations
 import argparse
 import json
 import random
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import torch
 from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 from transformers import (
     AutoModelForCausalLM,
@@ -15,7 +17,6 @@ from transformers import (
     BitsAndBytesConfig,
     Trainer,
     TrainingArguments,
-    default_data_collator,
     set_seed,
 )
 
@@ -119,21 +120,31 @@ def encode_messages(
         truncation=True,
     )
 
-    input_ids = list(full["input_ids"])
-    attention_mask = list(full["attention_mask"])
-    prompt_length = min(len(prompt["input_ids"]), len(input_ids))
-    labels = [-100] * prompt_length + input_ids[prompt_length:]
-    if not labels or all(label == -100 for label in labels):
+    prompt_length = len(prompt["input_ids"])
+    if prompt_length >= len(full["input_ids"]):
         return None
 
-    padding = max_length - len(input_ids)
-    input_ids.extend([tokenizer.pad_token_id] * padding)
-    attention_mask.extend([0] * padding)
-    labels.extend([-100] * padding)
+    input_ids = torch.tensor(full["input_ids"], dtype=torch.long)
+    labels = input_ids.clone()
+    labels[:prompt_length] = -100
     return {
-        "input_ids": torch.tensor(input_ids, dtype=torch.long),
-        "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
-        "labels": torch.tensor(labels, dtype=torch.long),
+        "input_ids": input_ids,
+        "attention_mask": torch.tensor(full["attention_mask"], dtype=torch.long),
+        "labels": labels,
+    }
+
+
+def collate_batch(
+    examples: list[dict[str, torch.Tensor]], *, pad_token_id: int
+) -> dict[str, torch.Tensor]:
+    if len(examples) == 1:
+        return {key: value.unsqueeze(0) for key, value in examples[0].items()}
+
+    return {
+        key: pad_sequence(
+            [example[key] for example in examples], batch_first=True, padding_value=padding
+        )
+        for key, padding in (("input_ids", pad_token_id), ("attention_mask", 0), ("labels", -100))
     }
 
 
@@ -234,7 +245,7 @@ def train(
         args=arguments,
         train_dataset=train_dataset,
         eval_dataset=validation_dataset,
-        data_collator=default_data_collator,
+        data_collator=partial(collate_batch, pad_token_id=tokenizer.pad_token_id),
         processing_class=tokenizer,
     )
     print(
