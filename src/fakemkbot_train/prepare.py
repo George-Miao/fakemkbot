@@ -36,9 +36,8 @@ def parse_raw_line(value: Any, line_number: int) -> tuple[str, bool]:
     return text.replace("\r\n", "\n").replace("\r", "\n").strip(), is_forwarded
 
 
-def load_records(path: Path, *, forwarded_only: bool = True) -> list[TrainingRecord]:
-    records: list[TrainingRecord] = []
-    seen: set[str] = set()
+def _load_texts(path: Path, *, forwarded_only: bool) -> list[str]:
+    texts: dict[str, None] = {}
 
     with path.open(encoding="utf-8") as source:
         for line_number, line in enumerate(source, start=1):
@@ -50,20 +49,36 @@ def load_records(path: Path, *, forwarded_only: bool = True) -> list[TrainingRec
                 raise ValueError(f"Line {line_number} is not valid JSON") from error
 
             text, is_forwarded = parse_raw_line(value, line_number)
-            if not text or (forwarded_only and not is_forwarded) or text in seen:
-                continue
-            seen.add(text)
-            records.append(
-                {
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": USER_PROMPT},
-                        {"role": "assistant", "content": text},
-                    ]
-                }
-            )
+            if text and (is_forwarded or not forwarded_only):
+                texts[text] = None
 
-    return records
+    return list(texts)
+
+
+def _training_record(text: str) -> TrainingRecord:
+    return {
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": USER_PROMPT},
+            {"role": "assistant", "content": text},
+        ]
+    }
+
+
+def load_records(path: Path, *, forwarded_only: bool = True) -> list[TrainingRecord]:
+    return [_training_record(text) for text in _load_texts(path, forwarded_only=forwarded_only)]
+
+
+def _shuffle_for_split[T](items: list[T], *, validation_ratio: float, seed: int) -> int:
+    """Shuffle in place and return the size of the validation prefix."""
+    count = len(items)
+    if count < 2:
+        raise ValueError("At least two unique messages are required")
+    if not 0.0 < validation_ratio < 1.0:
+        raise ValueError("Validation ratio must be between zero and one")
+
+    random.Random(seed).shuffle(items)
+    return min(count - 1, max(1, round(count * validation_ratio)))
 
 
 def split_records(
@@ -72,17 +87,9 @@ def split_records(
     validation_ratio: float,
     seed: int,
 ) -> tuple[list[TrainingRecord], list[TrainingRecord]]:
-    if len(records) < 2:
-        raise ValueError("At least two unique messages are required")
-    if not 0.0 < validation_ratio < 1.0:
-        raise ValueError("Validation ratio must be between zero and one")
-
     shuffled = list(records)
-    random.Random(seed).shuffle(shuffled)
-    validation_count = min(len(shuffled) - 1, max(1, round(len(shuffled) * validation_ratio)))
-    validation = shuffled[:validation_count]
-    train = shuffled[validation_count:]
-    return train, validation
+    split = _shuffle_for_split(shuffled, validation_ratio=validation_ratio, seed=seed)
+    return shuffled[split:], shuffled[:split]
 
 
 def write_jsonl(path: Path, records: Iterable[TrainingRecord]) -> None:
@@ -121,15 +128,11 @@ def prepare_dataset(
         if output_path.exists() and input_path.samefile(output_path):
             raise ValueError(f"Output {output_path} would overwrite input {input_path}")
 
-    records = load_records(input_path, forwarded_only=forwarded_only)
-    train, validation = split_records(
-        records,
-        validation_ratio=validation_ratio,
-        seed=seed,
-    )
-    write_jsonl(train_path, train)
-    write_jsonl(validation_path, validation)
-    return len(train), len(validation)
+    texts = _load_texts(input_path, forwarded_only=forwarded_only)
+    split = _shuffle_for_split(texts, validation_ratio=validation_ratio, seed=seed)
+    write_jsonl(train_path, (_training_record(texts[i]) for i in range(split, len(texts))))
+    write_jsonl(validation_path, (_training_record(texts[i]) for i in range(split)))
+    return len(texts) - split, split
 
 
 def build_parser() -> argparse.ArgumentParser:
