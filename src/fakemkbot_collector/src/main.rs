@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use grammers_client::Client;
+use grammers_client::{Client, tl::enums::Message};
 use grammers_mtsender::SenderPool;
 use grammers_session::{storages::SqliteSession, types::PeerRef};
 use serde::Serialize;
@@ -29,13 +29,13 @@ struct Args {
     )]
     limit: usize,
 
-    #[arg(long, help = "Override the latest Telegram message ID")]
+    #[arg(long, help = "Scan through this message ID even across gaps")]
     max_id: Option<i32>,
 
     #[arg(
         long,
         default_value_t = 11,
-        help = "Stop after this many consecutive absent message IDs"
+        help = "Without --max-id, stop after this many consecutive missing message IDs"
     )]
     max_empty_run: usize,
 }
@@ -125,13 +125,33 @@ fn message_id_batch(next_id: i32, max_id: Option<i32>) -> Vec<i32> {
     (next_id..=last_id).collect()
 }
 
-fn reached_history_end(consecutive_empty: &mut usize, has_text: bool, maximum: usize) -> bool {
-    if has_text {
-        *consecutive_empty = 0;
-        false
-    } else {
-        *consecutive_empty += 1;
-        *consecutive_empty >= maximum
+#[derive(Default)]
+struct History {
+    records: Vec<MessageRecord>,
+    consecutive_missing: usize,
+}
+
+impl History {
+    fn observe(&mut self, message: Option<&Message>) {
+        match message {
+            None | Some(Message::Empty(_)) => self.consecutive_missing += 1,
+            Some(Message::Service(_)) => self.consecutive_missing = 0,
+            Some(Message::Message(post)) => {
+                self.record(post.id, &post.message, post.fwd_from.is_some());
+            }
+        }
+    }
+
+    fn record(&mut self, id: i32, text: &str, is_forwarded: bool) {
+        self.consecutive_missing = 0;
+        if let Some(record) = clean_record(id, text, is_forwarded) {
+            self.records.push(record);
+        }
+    }
+
+    fn should_stop_early(&self, max_id: Option<i32>, limit: usize, max_empty_run: usize) -> bool {
+        (max_id.is_none() && self.consecutive_missing >= max_empty_run)
+            || (limit != 0 && self.records.len() >= limit)
     }
 }
 
@@ -149,9 +169,8 @@ async fn collect(
         return Err(anyhow!("Maximum empty run must be greater than zero"));
     }
 
-    let mut records = Vec::new();
+    let mut history = History::default();
     let mut next_id = 1_i32;
-    let mut consecutive_empty = 0_usize;
     'history: loop {
         let ids = message_id_batch(next_id, max_id);
         let Some(&last_id) = ids.last() else {
@@ -161,29 +180,11 @@ async fn collect(
             .get_messages_by_id(chat, &ids)
             .await
             .context("Failed to read chat messages by ID")?;
-        let mut messages = messages.into_iter();
 
-        for _ in &ids {
-            let message = messages.next().flatten();
-            let has_text = message
-                .as_ref()
-                .is_some_and(|message| !message.text().trim().is_empty());
-            if reached_history_end(&mut consecutive_empty, has_text, max_empty_run) {
+        for message in messages {
+            history.observe(message.as_ref().map(|message| &message.raw));
+            if history.should_stop_early(max_id, limit, max_empty_run) {
                 break 'history;
-            }
-            if !has_text {
-                continue;
-            }
-            let message = message.expect("a text message was checked above");
-            if let Some(record) = clean_record(
-                message.id(),
-                message.text(),
-                message.forward_header().is_some(),
-            ) {
-                records.push(record);
-                if limit != 0 && records.len() >= limit {
-                    break 'history;
-                }
             }
         }
 
@@ -192,7 +193,7 @@ async fn collect(
         }
         next_id = last_id + 1;
     }
-    Ok(records)
+    Ok(history.records)
 }
 
 fn write_records(path: &Path, records: &[MessageRecord]) -> Result<()> {
@@ -251,7 +252,9 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MessageRecord, clean_record, message_id_batch, reached_history_end};
+    use grammers_client::tl::types::MessageEmpty;
+
+    use super::{History, Message, MessageRecord, clean_record, message_id_batch};
 
     #[test]
     fn keeps_forwarded_non_empty_text() {
@@ -288,14 +291,43 @@ mod tests {
     }
 
     #[test]
-    fn stops_after_consecutive_empty_messages() {
-        let mut consecutive_empty = 0;
+    fn includes_the_largest_message_id_without_wrapping() {
+        assert_eq!(
+            message_id_batch(i32::MAX - 1, None),
+            [i32::MAX - 1, i32::MAX]
+        );
+    }
 
-        for _ in 0..10 {
-            assert!(!reached_history_end(&mut consecutive_empty, false, 11));
+    #[test]
+    fn bounded_scan_crosses_gaps_but_respects_the_record_limit() {
+        let mut history = History::default();
+        for _ in 0..3 {
+            history.observe(None);
+            assert!(!history.should_stop_early(Some(5), 1, 2));
         }
-        assert!(reached_history_end(&mut consecutive_empty, false, 11));
-        assert!(!reached_history_end(&mut consecutive_empty, true, 11));
-        assert_eq!(consecutive_empty, 0);
+
+        history.record(4, "hello", true);
+        assert_eq!(history.records[0].id, 4);
+        assert!(!history.should_stop_early(Some(5), 0, 2));
+        assert!(history.should_stop_early(Some(5), 1, 2));
+    }
+
+    #[test]
+    fn discovery_counts_only_consecutive_missing_ids() {
+        let mut history = History::default();
+        for (id, text, forwarded) in [(2, "", true), (4, " \n ", true), (6, "ordinary", false)] {
+            history.observe(None);
+            assert!(!history.should_stop_early(None, 1, 2));
+            history.record(id, text, forwarded);
+        }
+        assert!(history.records.is_empty());
+
+        history.observe(None);
+        assert!(!history.should_stop_early(None, 1, 2));
+        history.observe(Some(&Message::Empty(MessageEmpty {
+            id: 8,
+            peer_id: None,
+        })));
+        assert!(history.should_stop_early(None, 1, 2));
     }
 }
